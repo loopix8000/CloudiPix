@@ -71,21 +71,43 @@ internal fun FolderBrowser(
     }
     var creating by remember { mutableStateOf(false) }
     var opened by remember { mutableStateOf<OpenedFolder?>(null) }
+    // 읽어 둔 폴더 목록이다. 메인 스레드에서만 읽고 쓴다.
+    val listings = remember(excluded) { HashMap<String, List<File>>() }
+    fun isRoot(path: String) = roots.any { it.path == path }
+    // 저장소 최상위의 위는 저장소 목록(null)이다.
+    fun parentOf(path: String): String? {
+        val root = roots.firstOrNull { path.isWithin(it.path) }
+        return if (root == null || root.path == path) null else File(path).parent
+    }
     fun browse(path: String?) {
         requestedPath = path
-        if (path == null) opened = null
+        // 읽어 둔 목록이 있으면 누른 즉시 바꾸고, 최신 목록은 뒤에서 다시 읽어 맞춘다.
+        val cached = path?.let(listings::get)
+        when {
+            cached != null -> opened = OpenedFolder(path, cached)
+            path == null -> opened = null
+        }
     }
     val destination = requestedPath
     LaunchedEffect(destination) {
-        if (destination == null || destination == opened?.path) return@LaunchedEffect
-        val result = listFolders(destination, roots.any { it.path == destination }, excluded)
+        if (destination == null) return@LaunchedEffect
+        val result = listFolders(destination, isRoot(destination), excluded)
         if (requestedPath != destination) return@LaunchedEffect
         val folders = result.getOrNull()
-        if (folders != null) {
-            opened = OpenedFolder(destination, folders)
-        } else {
-            requestedPath = opened?.path
+        if (folders == null) {
+            listings.remove(destination)
+            // 읽어 둔 목록으로 이미 들어왔으면 위 폴더로 돌아가고, 아니면 보던 폴더에 머문다.
+            if (opened?.path == destination) browse(parentOf(destination)) else requestedPath = opened?.path
             Toast.makeText(context, R.string.folder_browser_read_failed, Toast.LENGTH_SHORT).show()
+            return@LaunchedEffect
+        }
+        listings[destination] = folders
+        if (opened != OpenedFolder(destination, folders)) opened = OpenedFolder(destination, folders)
+        // 다음에 누를 위 폴더와 하위 폴더의 목록을 미리 읽어 둔다. 다른 폴더로 옮기면 취소된다.
+        val next = listOfNotNull(parentOf(destination)) + folders.take(MAX_PREFETCH_FOLDERS).map(File::getPath)
+        for (folderPath in next) {
+            if (folderPath in listings) continue
+            listFolders(folderPath, isRoot(folderPath), excluded).getOrNull()?.let { listings[folderPath] = it }
         }
     }
     val path = opened?.path
@@ -119,7 +141,7 @@ internal fun FolderBrowser(
                     item {
                         BrowserRow(stringResource(R.string.folder_browser_up), GalleryIcons.Back) {
                             // 저장소 최상위에서는 저장소 목록으로 돌아간다.
-                            browse(if (root == null || root.path == path) null else File(path).parent)
+                            browse(parentOf(path))
                         }
                     }
                     item {
@@ -160,6 +182,9 @@ internal fun FolderBrowser(
             scope.launch {
                 val created = withContext(Dispatchers.IO) { folder.mkdir() }
                 if (created) {
+                    // 새 폴더는 비어 있고, 위로 돌아왔을 때 부모 목록에도 바로 보이게 한다.
+                    listings[folder.path] = emptyList()
+                    listings[path]?.let { siblings -> listings[path] = (siblings + folder).sortedBy { it.name.lowercase() } }
                     if (requestedPath == path) browse(folder.path)
                 } else Toast.makeText(context, R.string.folder_browser_create_failed, Toast.LENGTH_SHORT).show()
             }
@@ -169,6 +194,9 @@ internal fun FolderBrowser(
 }
 
 private data class OpenedFolder(val path: String, val folders: List<File>)
+
+// 한 폴더에서 미리 읽을 하위 폴더 수다. 목록 앞쪽, 화면 몇 장 분량까지만 읽는다.
+private const val MAX_PREFETCH_FOLDERS = 40
 
 // 목록이 맨 위에 닿은 뒤 남은 아래 방향 스크롤이 탐색창을 닫지 않도록 소비한다.
 private object FolderListScrollConnection : NestedScrollConnection {
