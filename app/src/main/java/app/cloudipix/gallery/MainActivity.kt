@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -129,6 +130,16 @@ abstract class GalleryActivity : ComponentActivity() {
             return true
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    /**
+     * 창을 HDR 모드로 바꾸는 요청을 받아들이지 않는다. 사진 확대 라이브러리는 게인맵이 든 사진(Ultra HDR)을 그리는 동안에만
+     * 창을 HDR 모드로 바꾸는데, 뷰어는 멈춘 페이지 한 장만 그 라이브러리로 그린다. 그래서 사진을 넘기거나 뷰어를 닫을 때마다
+     * 모드가 켜졌다 꺼지며 화면이 잠깐 어두워진다. 목록과 전환 중인 사진처럼 뷰어도 항상 SDR로 그린다.
+     */
+    override fun onWindowAttributesChanged(params: WindowManager.LayoutParams?) {
+        if (params?.colorMode == ActivityInfo.COLOR_MODE_HDR) params.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+        super.onWindowAttributesChanged(params)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
