@@ -67,15 +67,26 @@ private class SyncUploadBody(val size: Long, val mime: String, val write: (Outpu
     override fun writeTo(sink: BufferedSink) { hash = write(sink.outputStream()) }
 
     fun verify(response: Response) {
-        val digest = response.header("Repr-Digest") ?: return
-        if (response.header("Content-Encoding")?.equals("identity", ignoreCase = true) == false) return
-        val url = response.request.url
-        if (response.request.method != "HEAD" && response.code != 204 &&
-            response.header("Content-Location")?.let(url::resolve) != url) return
-        val sha256 = digest.split(',').firstOrNull { it.substringBefore('=').trim() == "sha-256" } ?: return
-        val value = sha256.substringAfter('=').substringBefore(';').trim().removeSurrounding(":")
+        val value = response.reprSha256() ?: return
         if (value.decodeBase64()?.hex() != hash) throw IOException("서버가 확인한 파일 내용이 원본과 다릅니다.")
     }
+}
+
+/** 서버가 요청한 파일의 내용에 대해 알려 준 SHA-256 값(Base64)입니다. 이 파일의 값이라고 볼 수 없는 응답이면 null입니다. */
+private fun Response.reprSha256(): String? {
+    val digest = header("Repr-Digest") ?: return null
+    if (header("Content-Encoding")?.equals("identity", ignoreCase = true) == false) return null
+    val url = request.url
+    if (request.method != "HEAD" && code != 204 && header("Content-Location")?.let(url::resolve) != url) return null
+    val sha256 = digest.split(',').firstOrNull { it.substringBefore('=').trim() == "sha-256" } ?: return null
+    return sha256.substringAfter('=').substringBefore(';').trim().removeSurrounding(":")
+}
+
+/** 서버가 알려 준 해시가 [expected]와 같으면 true, 알려 주지 않았으면 false입니다. 다른 값이면 전송이 잘못된 것이다. */
+private fun Response.confirmsSha256(expected: ByteArray): Boolean {
+    val value = reprSha256() ?: return false
+    if (value.decodeBase64()?.toByteArray()?.contentEquals(expected) != true) throw IOException("전송 결과가 원본과 다릅니다.")
+    return true
 }
 
 private fun Response.uploadVersion(): UploadVersion? {
@@ -464,10 +475,13 @@ class RemoteTransport @Inject constructor() {
         }
     }
 
-    internal suspend fun matches(server: RemoteServer, remotePath: String, input: File): Boolean {
-        val expected = MessageDigest.getInstance("SHA-256")
-        input.inputStream().use { it.copyTo(DigestOutputStream(discardBytes, expected)) }
-        return expected.digest().contentEquals(digest(server, remotePath, input.length()))
+    internal suspend fun matches(server: RemoteServer, remotePath: String, input: File): Boolean =
+        sha256(input).contentEquals(digest(server, remotePath, input.length()))
+
+    private fun sha256(input: File): ByteArray {
+        val hash = MessageDigest.getInstance("SHA-256")
+        input.inputStream().use { it.copyTo(DigestOutputStream(discardBytes, hash)) }
+        return hash.digest()
     }
 
     internal suspend fun digest(server: RemoteServer, path: String, maxBytes: Long = Long.MAX_VALUE): ByteArray {
@@ -535,12 +549,17 @@ class RemoteTransport @Inject constructor() {
         val temp = child(server, folder, "$tempPrefix${UUID.randomUUID()}.sgpart")
         val backup = replace?.let { child(server, folder, syncBackup ?: trashFileName(name)) }
         var published = false
+        // 원본을 지울 수 있는 전송은 올린 내용이 원본과 같은지 확인한 뒤에만 게시한다.
+        val expected = verifyFrom?.let(::sha256)
+        var confirmed = false
         try {
             val ftpVersion = when (server.protocol) {
                 RemoteProtocol.WebDav -> {
                     val url = sameOrigin(server, temp) ?: throw IOException()
                     val put = request(server, url).header("If-None-Match", "*").put(body)
-                    if (body is SyncUploadBody) put.header("Want-Repr-Digest", "sha-256=10").header("Accept-Encoding", "identity")
+                    if (body is SyncUploadBody || expected != null) {
+                        put.header("Want-Repr-Digest", "sha-256=10").header("Accept-Encoding", "identity")
+                    }
                     if (syncDigest != null) {
                         put.header("Content-Digest", "sha-256=:" + Base64.getEncoder().encodeToString(syncDigest) + ":")
                         // Nextcloud·ownCloud는 이 값을 파일과 함께 저장해 목록의 oc:checksums로 돌려준다.
@@ -549,12 +568,14 @@ class RemoteTransport @Inject constructor() {
                     val hasVersion = execute(put.build(), fileHttp).use {
                         if (it.code !in listOf(200, 201, 204)) throw IOException()
                         if (body is SyncUploadBody) body.verify(it)
+                        else if (expected != null) confirmed = it.confirmsSha256(expected)
                         it.uploadVersion() != null
                     }
-                    if (body is SyncUploadBody && !hasVersion) {
+                    if ((body is SyncUploadBody && !hasVersion) || (expected != null && !confirmed)) {
                         val head = request(server, url).head().header("Want-Repr-Digest", "sha-256=10").header("Accept-Encoding", "identity")
                         http.newCall(head.build()).execute().use {
-                            if (it.isSuccessful) body.verify(it)
+                            if (!it.isSuccessful) return@use
+                            if (body is SyncUploadBody) body.verify(it) else if (expected != null) confirmed = it.confirmsSha256(expected)
                         }
                     }
                     // WebDAV 서버는 MOVE 후 경로에 새 ETag를 부여할 수 있다.
@@ -567,8 +588,11 @@ class RemoteTransport @Inject constructor() {
                     ftp.mdtmFile(temp)?.timestamp?.timeInMillis?.let { UploadVersion(null, it) }
                 }
             }
-            // 일반 파일 이동은 게시 뒤 원본을 지울 수 있으므로 기존 전수 비교를 유지한다.
-            if (verifyFrom != null && !matches(server, temp, verifyFrom)) throw IOException("전송 결과가 원본과 다릅니다.")
+            // 서버가 받은 내용의 해시를 알려 주면 그 값으로 확인을 마친다. 알려 주지 않는 서버에서는 다시 내려받아 비교한다.
+            if (verifyFrom != null && expected != null && !confirmed &&
+                !expected.contentEquals(digest(server, temp, verifyFrom.length()))) {
+                throw IOException("전송 결과가 원본과 다릅니다.")
+            }
             currentCoroutineContext().ensureActive()
             if (replace != null) {
                 if (replace.path != target || (original == null && expectedDigest == null)) throw IOException()

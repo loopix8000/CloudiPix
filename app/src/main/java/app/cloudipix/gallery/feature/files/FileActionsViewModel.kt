@@ -82,8 +82,8 @@ class FileActionsViewModel @Inject constructor(
     internal suspend fun localSourcesToCopyForMove(media: List<Medium>, folder: FolderEntry): List<Medium> =
         repository.localSourcesToCopyForMove(media, folder)
 
-    internal suspend fun localMoveTarget(folder: FolderEntry, media: List<Medium>) =
-        folderSync.localMoveTarget(folder, media)
+    internal suspend fun localSyncTarget(folder: FolderEntry, media: List<Medium>) =
+        folderSync.localSyncTarget(folder, media)
 
     internal suspend fun transfer(
         media: List<Medium>, folder: FolderEntry, move: Boolean, crossVolumeIds: Set<Long>, byPath: Boolean,

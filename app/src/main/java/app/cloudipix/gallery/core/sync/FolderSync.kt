@@ -739,9 +739,14 @@ class FolderSync @Inject internal constructor(
         scheduler.enqueue(id, subfolder = subfolder)
     }
 
-    internal suspend fun localMoveTarget(folder: FolderEntry, items: List<Medium>): FolderEntry? =
+    /**
+     * 동기화하는 클라우드 폴더로 기기 파일을 보낼 때, 서버를 거치지 않고 기기의 동기화 위치에 바로 둘 수 있는 대상을 찾는다.
+     * 저장된 설정과 목록만 보고 서버에는 묻지 않는다. 바로 둘 수 없는 항목은 결과에서 빠지며 호출한 쪽이 서버로 보낸다.
+     */
+    internal suspend fun localSyncTarget(folder: FolderEntry, items: List<Medium>): LocalSyncTarget? =
         withContext(Dispatchers.IO) {
-            if (!isRemoteId(folder.bucketId) || items.isEmpty() || items.any(Medium::isRemote)) return@withContext null
+            val candidates = items.filterNot(Medium::isRemote)
+            if (!isRemoteId(folder.bucketId) || candidates.isEmpty()) return@withContext null
             val link = gallery.linkedFolders.first().firstOrNull { it.bucketId == folder.bucketId } ?: return@withContext null
             val location = link.effectiveSync ?: return@withContext null
             val root = storagePath(location) ?: return@withContext null
@@ -754,20 +759,22 @@ class FolderSync @Inject internal constructor(
                 .firstOrNull { it.equals(path.volumeName, ignoreCase = true) } ?: return@withContext null
             val directory = path.path.trim('/')
             val rootName = directory.substringBefore('/')
-            if (rootName !in setOf("DCIM", "Pictures", "Download")) return@withContext null
+            // 모든 파일 접근 권한이 있으면 동기화 위치가 어디든 경로로 직접 쓴다. 없으면 미디어 저장소가 받는 위치만 쓴다.
+            val writable = if (hasAllFilesAccess()) rootName.isNotEmpty() && !rootName.equals("Android", ignoreCase = true)
+                else rootName in setOf("DCIM", "Pictures", "Download")
+            if (!writable) return@withContext null
             val filter = gallery.folderFileFilters.first()[folder.bucketId]
             val excludedChild = location.excludedLocalChild.takeIf { relative.isNullOrEmpty() }
-            if (items.any { item ->
-                val mime = photoMime(item.name)
-                val entry = RemoteEntry("", item.name, directory = false, mimeType = mime)
-                entry.type == null || !isVisibleSyncName(item.name) ||
-                    item.name.equals(excludedChild, ignoreCase = true) || filter?.allows(item.name, mime, null) == false
-            }) return@withContext null
-            // 목록에 이미 있는 같은 이름의 파일은 기존 서버 이동의 충돌 검사로 처리한다.
+            // 목록에 이미 있는 같은 이름의 파일은 기존 서버 전송의 충돌 검사로 처리한다.
             val names = gallery.albums.first().firstOrNull { it.id == folder.bucketId }?.photos.orEmpty()
                 .mapTo(hashSetOf()) { syncKey(it.name) }
-            if (items.any { syncKey(it.name) in names }) return@withContext null
-            folder.copy(path = "$directory/", volumeName = volume)
+            val ids = candidates.filter { item ->
+                val mime = photoMime(item.name)
+                val entry = RemoteEntry("", item.name, directory = false, mimeType = mime)
+                entry.type != null && isVisibleSyncName(item.name) && !item.name.equals(excludedChild, ignoreCase = true) &&
+                    filter?.allows(item.name, mime, null) != false && syncKey(item.name) !in names
+            }.mapTo(hashSetOf(), Medium::id)
+            if (ids.isEmpty()) null else LocalSyncTarget(folder.copy(path = "$directory/", volumeName = volume), ids)
         }
 
     internal suspend fun remoteFilesChanged(edits: List<RemoteFileChange>) {
@@ -1342,6 +1349,9 @@ class FolderSync @Inject internal constructor(
         const val TREE_GRANT = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     }
 }
+
+/** 기기의 동기화 위치를 가리키는 [folder]와, 그곳에 바로 둘 수 있는 기기 항목의 [ids]입니다. */
+internal class LocalSyncTarget(val folder: FolderEntry, val ids: Set<Long>)
 
 private class PendingMediaChanges(val token: String, val paths: MutableMap<String, SyncStamp?>, val remotePaths: MutableMap<String, Boolean>) {
     // 전송이 끝나면서 생긴 미디어 알림은 방금 확정한 기록과 메모리에서 비교한다.

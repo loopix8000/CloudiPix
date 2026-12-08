@@ -1,6 +1,7 @@
 package app.cloudipix.gallery.core.data
 
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.room.withTransaction
 
@@ -603,8 +604,19 @@ class MediaRepository @Inject constructor(
         val copiedFavorites = mutableSetOf<String>()
         val changes = mutableListOf<RemoteFileChange>()
         val imported = mutableSetOf<Long>()
+        // 끝난 파일은 전체가 끝나기 전에도 클라우드 폴더에 보이게 한다. 빠르게 끝나는 작업은 1초 단위로 묶어 반영한다.
+        var appliedAt = SystemClock.elapsedRealtime()
+        suspend fun applyFinished(force: Boolean) {
+            val now = SystemClock.elapsedRealtime()
+            if (changes.isEmpty() || (!force && now - appliedAt < 1_000)) return
+            val finished = changes.toList()
+            changes.clear()
+            appliedAt = now
+            applyRemoteChanges(finished)
+        }
         try {
             val completed = items.count { item ->
+                applyFinished(force = false)
                 when {
                     item.bucketId == folder.bucketId -> true
                     item.isRemote || cloudTarget -> {
@@ -651,7 +663,7 @@ class MediaRepository @Inject constructor(
             }
             return TransferResult(completed, copiedFavorites)
         } finally {
-            applyRemoteChanges(changes)
+            applyFinished(force = true)
             if (imported.isNotEmpty()) sync(imported)
         }
     }

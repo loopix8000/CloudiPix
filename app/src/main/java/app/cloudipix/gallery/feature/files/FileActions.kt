@@ -156,17 +156,15 @@ fun FileActions(
             }
         }
     }
-    fun commit(requestMediaLocation: Boolean = false, destination: suspend () -> FolderEntry) = perform {
-        val requested = destination()
+    suspend fun send(
+        items: List<Medium>, folder: FolderEntry, cloudTarget: Boolean, requestMediaLocation: Boolean,
+    ): Boolean {
         val moving = action == FileAction.Move
-        val localSources = local.filterNot { it.bucketId == requested.bucketId }
-        val syncedTarget = if (moving && cloud.isEmpty()) viewModel.localMoveTarget(requested, localSources) else null
-        val folder = syncedTarget ?: requested
-        val cloudTarget = isRemoteId(folder.bucketId) && syncedTarget == null
+        val localSources = items.filter { !it.isRemote && it.bucketId != folder.bucketId }
         // 사진·동영상 컬렉션이 받지 않는 위치로는 모든 파일 접근 권한이 있어야 옮기거나 저장할 수 있다.
         val localTarget = !cloudTarget && folder.volumeName != null
-        val needsAllFiles = localTarget && selected.any { !folder.path.acceptsMedia(it.type) }
-        if (needsAllFiles && !hasAllFilesAccess() && !requestAllFiles()) return@perform false
+        val needsAllFiles = localTarget && items.any { !folder.path.acceptsMedia(it.type) }
+        if (needsAllFiles && !hasAllFilesAccess() && !requestAllFiles()) return false
         // 권한이 있으면 기기 사진을 파일 경로로 처리해 수정 허락과 원본 삭제 확인을 묻지 않는다.
         val byPath = localTarget && hasAllFilesAccess()
         val copiedSources = if (moving) viewModel.localSourcesToCopyForMove(localSources, folder) else emptyList()
@@ -179,33 +177,42 @@ fun FileActions(
         }
         if (moving && !cloudTarget && !byPath) {
             val inPlace = localSources.filterNot { it.id in crossVolumeIds }
-            if (!approve(inPlace, viewModel::writeRequest)) return@perform false
+            if (!approve(inPlace, viewModel::writeRequest)) return false
         }
         val versions = if (copiedSources.isEmpty() || byPath) emptyMap() else viewModel.generations(copiedSources)
         var sourceFavorites = emptySet<String>()
         try {
-            sourceFavorites = viewModel.transfer(selected, folder, moving, crossVolumeIds, byPath)
+            sourceFavorites = viewModel.transfer(items, folder, moving, crossVolumeIds, byPath)
             if (copiedSources.isNotEmpty() && !byPath) {
                 if (versions != viewModel.generations(copiedSources)) {
                     Toast.makeText(context, R.string.cloud_source_changed, Toast.LENGTH_LONG).show()
-                    return@perform false
+                    return false
                 }
                 val needsConsent = viewModel.deleteMovedSources(copiedSources, versions)
                 for (batch in needsConsent.chunked(2000)) {
                     if (viewModel.generations(batch).any { (id, version) -> versions[id] != version }) {
                         Toast.makeText(context, R.string.cloud_source_changed, Toast.LENGTH_LONG).show()
-                        return@perform false
+                        return false
                     }
                     if (!requestConsent(viewModel.trashRequest(batch, TrashChange.Delete))) {
                         Toast.makeText(context, R.string.cloud_original_kept, Toast.LENGTH_LONG).show()
-                        return@perform false
+                        return false
                     }
                 }
             }
         } finally {
             if (copiedSources.isNotEmpty()) viewModel.finishCopiedMove(sourceFavorites, copiedSources)
         }
-        true
+        return true
+    }
+    fun commit(requestMediaLocation: Boolean = false, destination: suspend () -> FolderEntry) = perform {
+        val requested = destination()
+        // 동기화 폴더로 보내는 기기 파일은 기기의 동기화 위치에 바로 둔다. 화면에는 곧바로 보이고 서버에는 동기화가 올린다.
+        val synced = viewModel.localSyncTarget(requested, local.filterNot { it.bucketId == requested.bucketId })
+        val (onDevice, viaServer) = selected.partition { synced != null && !it.isRemote && it.id in synced.ids }
+        if (synced != null && onDevice.isNotEmpty() &&
+            !send(onDevice, synced.folder, cloudTarget = false, requestMediaLocation)) return@perform false
+        viaServer.isEmpty() || send(viaServer, requested, isRemoteId(requested.bucketId), requestMediaLocation)
     }
     fun chooseDestination(
         name: String,
