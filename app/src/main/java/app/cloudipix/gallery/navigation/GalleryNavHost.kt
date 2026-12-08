@@ -231,8 +231,10 @@ fun GalleryNavHost(
         val request = pendingPhoto ?: return@LaunchedEffect
         val source = navController.currentBackStackEntry
         val uri = request.medium.displayUri
+        // 서버에서 받아 둔 사본도 기기 사진처럼 미리보기를 만든다. 막 받은 사본은 메모리에 미리보기가 없어
+        // 만들지 않으면 썸네일이 준비될 때까지 화면이 검게 보인다.
         val preview = async {
-            if (uri.scheme == "content") fullFramePreview(context, uri, cacheOnly = request.medium.localCopyUri != null) else null
+            if (uri.scheme == "content") fullFramePreview(context, uri) else null
         }
         // 선택한 칸의 시작 위치가 배치된 다음 프레임에 뷰어를 연다.
         withFrameNanos { }

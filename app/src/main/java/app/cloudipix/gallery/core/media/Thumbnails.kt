@@ -81,9 +81,9 @@ val Medium.indexedMedia: IndexedMedia?
 /**
  * 뷰어를 열 때 먼저 보여 줄 전체 구도 미리보기입니다.
  * 메모리 캐시에 전체 구도 미리보기나 정사각형이 아닌 썸네일이 있으면 바로 쓰고,
- * 정사각형 타일만 있으면 원본에서 작은 미리보기를 새로 만듭니다. [cacheOnly]이면 새로 만들지 않습니다.
+ * 정사각형 타일만 있으면 원본에서 작은 미리보기를 새로 만듭니다.
  */
-internal suspend fun fullFramePreview(context: Context, uri: Uri, cacheOnly: Boolean = false): BitmapImage? {
+internal suspend fun fullFramePreview(context: Context, uri: Uri): BitmapImage? {
     val loader = SingletonImageLoader.get(context)
     val uncropped = Thumbnail(uri).uncroppedKey
     val cache = loader.memoryCache
@@ -92,7 +92,6 @@ internal suspend fun fullFramePreview(context: Context, uri: Uri, cacheOnly: Boo
         val tile = cache[MemoryCache.Key(uri.toString())]?.image as? BitmapImage
         if (tile != null && tile.width != tile.height) return tile
     }
-    if (cacheOnly) return null
 
     val request = ImageRequest.Builder(context)
         .data(uri)
