@@ -377,6 +377,14 @@ internal fun ViewerScreen(
     LaunchedEffect(current?.id, current?.localCopyUri, currentUri, readableUri, needsDetails) {
         if (current != null && needsDetails) viewModel.loadDetails(current, readableUri)
     }
+    // 아직 이전 항목의 정보이면 상단 날짜와 메타데이터 시트에는 쓰지 않는다.
+    val currentDetails = state.details.takeIf { chromeMedium != null && state.detailsOwner == chromeMedium.id }
+    // 새 항목의 정보를 읽는 동안에는 이전 항목의 패널을 그대로 두었다가 한 번에 바꿔,
+    // 패널이 줄었다 커지며 깜빡이지 않게 한다. 패널을 새로 열 때는 이전 내용을 쓰지 않는다.
+    val readyPanel = chromeMedium?.let { medium -> currentDetails?.let { medium to it } }
+    var lastPanel by remember(info) { mutableStateOf<Pair<Medium, MediaDetails>?>(null) }
+    if (info && readyPanel != null) SideEffect { lastPanel = readyPanel }
+    val panel = readyPanel ?: lastPanel ?: chromeMedium?.let { it to MediaDetails() }
 
     // 세로로 끌기: 아래로 끌면 사진이 손가락을 따라 내려갑니다(정보 패널이 열려 있으면 움직이지 않음).
     // 기준 거리를 넘겨 아래로 놓으면 정보 패널을 닫거나 뷰어를 닫고, 위로 놓으면 정보 패널을 엽니다.
@@ -532,7 +540,7 @@ internal fun ViewerScreen(
             val medium = chromeMedium ?: return@AnimatedVisibility
             TopChrome(
                 medium = medium,
-                dateTaken = if (medium.isRemote) state.details.taken ?: medium.dateTaken else medium.dateTaken,
+                dateTaken = if (medium.isRemote) currentDetails?.taken ?: medium.dateTaken else medium.dateTaken,
                 infoOpen = info,
                 panorama = panorama.available,
                 panoramaOn = sphere != null,
@@ -555,8 +563,8 @@ internal fun ViewerScreen(
                 },
             ).then(chromeOverlay),
         ) {
-            val medium = chromeMedium ?: return@AnimatedVisibility
-            DetailsPanel(medium, state.details, onClose = { info = false })
+            val (medium, details) = panel ?: return@AnimatedVisibility
+            DetailsPanel(medium, details, onClose = { info = false })
         }
 
         AnimatedVisibility(
@@ -609,7 +617,7 @@ internal fun ViewerScreen(
     if (metadata && chromeMedium != null) {
         MetadataSheet(
             medium = chromeMedium,
-            details = state.details,
+            details = currentDetails ?: MediaDetails(),
             onSave = { edit ->
                 metadata = false
                 if (chromeMedium.isRemote) {

@@ -37,18 +37,23 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+/** 원격 항목으로 넘어간 뒤 받아 둔 원본의 EXIF를 기다리는 시간입니다. */
+private const val REMOTE_DETAILS_GRACE_MS = 300L
+
 /**
  * 뷰어 상태입니다. [media]는 폴더 화면과 같은 순서로 정렬한 목록이고, [startIndex]는 처음 열 항목의 위치입니다.
- * [libraryLoaded]가 거짓이면 아직 목록을 읽는 중입니다.
+ * [libraryLoaded]가 거짓이면 아직 목록을 읽는 중입니다. [details]는 [detailsOwner] 항목의 정보입니다.
  */
 data class ViewerUiState(
     val media: List<Medium> = emptyList(),
     val libraryLoaded: Boolean = false,
     val startIndex: Int = 0,
     val details: MediaDetails = MediaDetails(),
+    val detailsOwner: Long? = null,
     val autoplayNextVideo: Boolean = false,
     val backgroundPlayback: Boolean = false,
     val volumeButtonPaging: Boolean = false,
@@ -71,15 +76,17 @@ class ViewerViewModel @Inject constructor(
     private val route = savedStateHandle.toRoute<Viewer>()
     val isFavorites = route.bucketId == FAVORITES_BUCKET_ID
 
-    /** 지금 보고 있는 항목의 정보 시트 내용입니다. 목록과 따로 갱신합니다. */
-    private val shownDetails = MutableStateFlow(MediaDetails())
+    /** 지금 보고 있는 항목의 정보 시트 내용과 그 항목의 ID입니다. 목록과 따로 갱신합니다. */
+    private data class ShownDetails(val owner: Long? = null, val details: MediaDetails = MediaDetails())
+
+    private val shownDetails = MutableStateFlow(ShownDetails())
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val gallery: Flow<ViewerUiState> = settings.settings
         .flatMapLatest { config -> repository.mediaIn(route.bucketId, config.mediaFilter).map { viewerState(it, config) } }
         .flowOn(Dispatchers.Default)
 
-    val state: StateFlow<ViewerUiState> = combine(gallery, shownDetails) { base, details -> base.copy(details = details) }
+    val state: StateFlow<ViewerUiState> = combine(gallery, shownDetails) { base, shown -> base.copy(details = shown.details, detailsOwner = shown.owner) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ViewerUiState())
 
     private fun viewerState(media: List<Medium>, config: GallerySettings): ViewerUiState {
@@ -125,31 +132,41 @@ class ViewerViewModel @Inject constructor(
 
     /**
      * 정보 시트 내용을 읽습니다. 기기 항목은 MediaStore와 EXIF에서 읽습니다.
-     * 원격 항목은 서버 경로를 먼저 보여 준 뒤, 기기 사본 경로와 [original]의 EXIF를 차례로 덧붙입니다.
+     * 원격 항목은 서버와 기기 사본 경로를 먼저 보여 준 뒤 [original]의 EXIF를 덧붙입니다.
+     * 읽는 동안 이전 내용을 비우지 않습니다. 화면은 [ViewerUiState.detailsOwner]로 어느 항목의 정보인지 구분합니다.
      */
     suspend fun loadDetails(medium: Medium, original: Uri?) {
         if (medium.isRemote) loadRemoteDetails(medium, original) else loadDeviceDetails(medium)
     }
 
     private suspend fun loadDeviceDetails(medium: Medium) {
-        shownDetails.value = MediaDetails()
-        shownDetails.value = detailsLoader.load(medium.uri, medium.name)
+        shownDetails.value = ShownDetails(medium.id, detailsLoader.load(medium.uri, medium.name))
     }
 
     private suspend fun loadRemoteDetails(medium: Medium, original: Uri?) {
-        val serverOnly = MediaDetails(path = repository.remotePathLabel(medium))
-        shownDetails.value = serverOnly
-        val copyPath = medium.localCopyUri?.let { mediaPaths.absolute(it) }
-        val withCopy = serverOnly.copy(localPath = copyPath?.let(LocalStoragePath::absolute))
-        shownDetails.value = withCopy
-        if (original == null) return
-        shownDetails.value = try {
+        val path = repository.remotePathLabel(medium)
+        val localPath = medium.localCopyUri?.let { mediaPaths.absolute(it) }?.let(LocalStoragePath::absolute)
+        val withCopy = MediaDetails(path = path, localPath = localPath)
+        // 같은 항목을 다시 읽을 때는 이미 보여 준 EXIF를 남겨 두고 경로만 고쳐 패널이 줄어들지 않게 한다.
+        val shown = shownDetails.value
+        val switching = shown.owner != medium.id
+        val interim = if (switching) withCopy else shown.details.copy(path = path, localPath = localPath)
+        if (original == null) {
+            // 받아 둔 원본이 곧 준비되면 경로만 있는 내용을 거치지 않고 EXIF까지 한 번에 바꾼다.
+            // 원본이 준비되면 이 작업은 취소되고 원본과 함께 다시 시작한다.
+            if (switching) delay(REMOTE_DETAILS_GRACE_MS)
+            shownDetails.value = ShownDetails(medium.id, interim)
+            return
+        }
+        if (!switching) shownDetails.value = ShownDetails(medium.id, interim)
+        val loaded = try {
             detailsLoader.fromOriginal(original, withCopy, photoMime(medium.name))
         } catch (_: IOException) {
-            withCopy
+            interim
         } catch (_: SecurityException) {
-            withCopy
+            interim
         }
+        shownDetails.value = ShownDetails(medium.id, loaded)
     }
 
     fun toggleFavorite(medium: Medium) = viewModelScope.launch {
