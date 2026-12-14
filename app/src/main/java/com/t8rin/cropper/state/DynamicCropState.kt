@@ -132,12 +132,14 @@ class DynamicCropState internal constructor(
 
         // Get whether user touched outside, handles of rectangle or inner region or overlay
         // rectangle. Depending on where is touched we can move or scale overlay
+        // 사진이 화면 밖으로 넘칠 만큼 확대되어 있으면 틀 안을 끌 때 틀 대신 사진을 옮긴다.
+        // 틀이 화면을 거의 채운 상태에서도 원하는 부분을 틀 안으로 가져올 수 있어야 한다.
         touchRegion = getTouchRegion(
             position = touchPositionOnScreen,
             rect = overlayRect,
             threshold = handleSize * 1.5f
         ).let {
-            if (it == TouchRegion.Inside && !isOverlayDraggable) TouchRegion.None else it
+            if (it == TouchRegion.Inside && (!isOverlayDraggable || canPanImage())) TouchRegion.None else it
         }
         pressedHandle = if (handlesTouched(touchRegion)) touchRegion else TouchRegion.None
 
@@ -183,6 +185,19 @@ class DynamicCropState internal constructor(
 
             snapOverlayRectTo(newRect)
         }
+    }
+
+    /**
+     * 사진 일부가 화면 밖으로 나가 있어 끌어서 옮겨야 볼 수 있는지 확인한다.
+     * 편집 준비 중에는 틀 안 드래그와 마찬가지로 사진도 고정한다.
+     */
+    private fun canPanImage(): Boolean {
+        if (!pannable || !isOverlayDraggable) return false
+        val tolerance = 1f
+        return drawAreaRect.left < -tolerance ||
+                drawAreaRect.top < -tolerance ||
+                drawAreaRect.right > containerSize.width + tolerance ||
+                drawAreaRect.bottom > containerSize.height + tolerance
     }
 
     private fun getAspectRatio(): Float {
@@ -232,7 +247,8 @@ class DynamicCropState internal constructor(
         if (touchRegion == TouchRegion.None || gestureInvoked) {
             doubleTapped = false
 
-            val newPan = if (gestureInvoked) Offset.Zero else panChange
+            // 사진 전체가 보일 때는 사진을 고정하고, 확대해 일부가 가려졌을 때만 끌어서 옮긴다.
+            val newPan = if (canPanImage()) panChange else Offset.Zero
 
             updateTransformState(
                 centroid = centroid,

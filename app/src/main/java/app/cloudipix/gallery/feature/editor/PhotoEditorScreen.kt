@@ -262,7 +262,6 @@ fun PhotoEditorScreen(onBack: () -> Unit, viewModel: PhotoEditorViewModel = hilt
                         contentDescription = description,
                         cropProperties = cropProperties,
                         state = cropper,
-                        enableImagePan = false,
                         isOverlayDraggable = frameReady,
                         onCropStart = {},
                         onZoomChange = {},
