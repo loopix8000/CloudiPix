@@ -1270,10 +1270,6 @@ class FolderSync @Inject internal constructor(
         val progress = run?.progress
         val now = System.currentTimeMillis()
         val previous = status.value[location.id]
-        val subfolders = if (paths == null) progress?.subfolders.orEmpty() else {
-            previous?.subfolders.orEmpty().mapValues { (_, result) -> result.copy(lastRun = result.lastRun ?: previous?.lastRun) } +
-                progress?.subfolders.orEmpty()
-        }
         val result = FolderSyncStatus(
             lastRun = now,
             previousFullRun = if (paths == null) null else previous?.lastFullRun,
@@ -1282,18 +1278,43 @@ class FolderSync @Inject internal constructor(
             counts = progress?.counts,
             conflictPolicy = policy,
             resolvedConflicts = progress?.resolvedConflicts ?: SyncConflictCounts(),
-            subfolders = subfolders,
+            subfolders = progress?.subfolders.orEmpty(),
+            failedPaths = run?.failedPaths.orEmpty(),
+            conflictPaths = run?.conflictPaths.orEmpty(),
         )
         val partial = paths != null || subtree != null
         val rootStatus = if (!partial) result else {
             val root = previous ?: FolderSyncStatus()
-            val covered = progress?.finishedSubfolders.orEmpty() + progress?.subfolders.orEmpty().keys + listOfNotNull(subtree)
-            val updates = covered.associateWith { path ->
-                if (path == subtree) SyncSubfolderResult(progress?.counts ?: SyncFileCounts(), result.conflicts,
-                    result.resolvedConflicts, now, result.failed)
-                else (progress?.subfolders?.get(path) ?: SyncSubfolderResult()).copy(lastRun = now, failed = result.failed)
+            // 다른 파일의 성공으로 이전 실패를 지우지 않는다. 전체 실행은 새 결과로 모두 대체한다.
+            fun remaining(old: Set<String>, added: Set<String>): Set<String> {
+                if (old.isEmpty()) return added
+                val retained = old.filterNotTo(mutableSetOf()) { path ->
+                    if (subtree != null) path.isWithinSubfolder(subtree) && !result.failed
+                    else paths?.contains(path) == true && (!result.failed || path in added)
+                }
+                return retained.apply { addAll(added) }
             }
-            root.copy(subfolders = root.subfolders + updates)
+            // 재시작 후 경로를 모르는 실패는 전체 실행에서만 해제한다.
+            val priorFailures = if (root.failed && root.failedPaths.isEmpty()) setOf("") else root.failedPaths
+            val failures = remaining(priorFailures, result.failedPaths.ifEmpty {
+                if (result.failed) paths ?: setOfNotNull(subtree) else emptySet()
+            })
+            val conflicts = remaining(root.conflictPaths, result.conflictPaths)
+            val unknownConflicts = root.conflicts > 0 && root.conflictPaths.isEmpty()
+            val covered = progress?.finishedSubfolders.orEmpty() + progress?.subfolders.orEmpty().keys +
+                (if (subtree != null) setOf(subtree) else progress?.selectedSubfolders.orEmpty())
+            val updates = covered.associateWith { path ->
+                val own = if (path == subtree) SyncSubfolderResult(result.counts ?: SyncFileCounts(), result.conflicts,
+                    result.resolvedConflicts) else result.subfolders[path] ?: SyncSubfolderResult()
+                own.copy(lastRun = now, failed = failures.any { it.isWithinSubfolder(path) },
+                    conflicts = maxOf(own.conflicts, conflicts.count { it.isWithinSubfolder(path) }))
+            }
+            root.copy(
+                subfolders = root.subfolders + updates,
+                failed = failures.isNotEmpty(), failedPaths = failures,
+                conflicts = if (unknownConflicts) maxOf(root.conflicts, conflicts.size) else conflicts.size,
+                conflictPaths = if (unknownConflicts) emptySet() else conflicts,
+            )
         }
         try {
             val durationMs = SystemClock.elapsedRealtime() - startedAt

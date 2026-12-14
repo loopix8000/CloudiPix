@@ -24,7 +24,7 @@ import java.util.Locale
 
 /**
  * 모든 파일 접근 권한으로 기기 폴더를 직접 읽고 쓴다. 폴더 선택기가 고를 수 없는 Download 루트도 다룰 수 있다.
- * 문서 ID와 동작은 [LocalSyncTree]와 같게 맞춘다. 같은 이름이 있으면 덮어쓰지 않고, 폴더 삭제는 하위까지 지운다.
+ * 문서 ID와 동작은 [LocalSyncTree]와 같게 맞춘다. 같은 이름이 있으면 덮어쓰지 않는다.
  */
 internal class LocalFileTree(private val context: Context, tree: Uri) : LocalSyncStorage {
     private val storage = context.getSystemService(StorageManager::class.java)
@@ -112,9 +112,9 @@ internal class LocalFileTree(private val context: Context, tree: Uri) : LocalSyn
     }
 
     override fun delete(id: String) {
+        // 목록을 읽은 뒤 같은 경로에 폴더가 생겨도 하위 항목은 건드리지 않는다.
         val target = file(id)
-        val deleted = if (target.isDirectory) target.deleteRecursively() else target.delete()
-        if (!deleted) throw IOException("로컬 파일을 지울 수 없습니다.")
+        if (!target.isFile || !target.delete()) throw IOException("로컬 파일을 지울 수 없습니다.")
     }
 
     override fun removeEmptyDirectory(id: String) {

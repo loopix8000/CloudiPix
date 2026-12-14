@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileNotFoundException
@@ -55,6 +56,9 @@ internal data class FolderSyncStatus(
     // 연결된 하위 폴더별 집계. 키는 동기화 루트 기준 상대 경로다.
     val subfolders: Map<String, SyncSubfolderResult> = emptyMap(),
     val previousFullRun: Long? = null,
+    // 같은 프로세스에서 재처리한 경로만 해제한다. 기록 파일에는 기존 실패 여부와 충돌 건수만 저장한다.
+    @Transient val failedPaths: Set<String> = emptySet(),
+    @Transient val conflictPaths: Set<String> = emptySet(),
 ) {
     val lastFullRun: Long? get() = previousFullRun ?: lastRun
     val isComplete: Boolean get() = lastRun != null && !failed && conflicts == 0
@@ -65,11 +69,14 @@ internal data class FolderSyncStatus(
         return copy(
             lastRun = own?.lastRun ?: if (own == null) lastFullRun else lastRun,
             conflicts = own?.conflicts ?: 0,
-            failed = own?.failed ?: failed,
+            failed = own?.failed ?: (failed && (failedPaths.isEmpty() ||
+                failedPaths.any { it.isEmpty() || it.isWithinSubfolder(subfolder) })),
             counts = own?.counts,
             conflictPolicy = conflictPolicy?.takeIf { own != null },
             resolvedConflicts = own?.resolvedConflicts ?: SyncConflictCounts(),
             subfolders = emptyMap(),
+            failedPaths = emptySet(),
+            conflictPaths = emptySet(),
         )
     }
 }

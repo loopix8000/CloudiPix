@@ -32,6 +32,7 @@ import java.security.MessageDigest
 import java.util.UUID
 
 private const val MAX_CONCURRENT_DOWNLOADS = 8
+private const val PROGRESS_INTERVAL_MS = 150L
 private const val CHECKPOINT_INTERVAL_MS = 30_000L
 // 한 실행에서 원본을 읽어 내용을 비교하는 폴더 수. 목록 비교 자리와 따로 센다.
 private const val MAX_CONTENT_COMPARISONS = 2
@@ -44,10 +45,13 @@ internal data class SyncStamp(val size: Long, val modified: Long, val etag: Stri
 
 @Serializable
 internal data class SyncedFile(val hash: String, val local: SyncStamp, val remote: SyncStamp? = null) {
-    fun matchesBoth(localNow: SyncStamp?, remoteNow: SyncStamp?): Boolean =
-        local.modified > 0 && local == localNow && remote != null && remoteNow != null && remote.size == remoteNow.size &&
+    fun matchesBoth(localNow: SyncStamp?, remoteNow: SyncStamp?, serverHash: String? = null): Boolean {
+        if (local.modified <= 0 || local != localNow || remoteNow == null) return false
+        if (serverHash != null) return serverHash == hash
+        return remote != null && remote.size == remoteNow.size &&
             (hashForRemote(remoteNow) != null || (remote.modified > 0 && remote.modified == remoteNow.modified &&
                 (remote.etag == null || remote.etag == remoteNow.etag)))
+    }
 
     fun hashForRemote(stamp: SyncStamp?): String? {
         // 강한 ETag만 서버 파일의 내용이 그대로임을 보장한다.
@@ -58,10 +62,10 @@ internal data class SyncedFile(val hash: String, val local: SyncStamp, val remot
     }
 }
 
-internal fun SyncedFile?.canQueueDownload(localNow: SyncStamp?, remoteNow: SyncStamp): Boolean {
+internal fun SyncedFile?.canQueueDownload(localNow: SyncStamp?, remoteNow: SyncStamp, serverHash: String? = null): Boolean {
     if (this == null) return localNow == null
     return remote != null && localNow != null && localNow.modified > 0 && local == localNow &&
-        !matchesBoth(localNow, remoteNow) && hashForRemote(remoteNow) == null
+        !matchesBoth(localNow, remoteNow, serverHash) && (serverHash != null || hashForRemote(remoteNow) == null)
 }
 
 internal enum class SyncOutcome { Success, Failed, Retry }
@@ -202,7 +206,7 @@ internal class FolderSyncRun(
     private class RemoteOnly(val path: String, val entry: RemoteEntry)
     private class LocalGone(val path: String, val record: SyncedFile, val remote: RemoteEntry)
     private class RemoteGone(val path: String, val record: SyncedFile, val document: LocalDocument)
-    private class ServerMove(val source: LocalGone, val hash: String)
+    private class UploadPlan(val hash: String, val moveFrom: LocalGone?)
     private sealed interface DirectoryComparisonEvent {
         data class Discovered(val directories: List<Directory>) : DirectoryComparisonEvent
         // 목록 비교를 마치고 비교 자리를 내줬다. 내용 비교는 이어서 진행한다.
@@ -242,12 +246,31 @@ internal class FolderSyncRun(
     }
 
     private var lastCheckpoint = System.currentTimeMillis()
-    var progress = FolderSyncProgress(location.id, conflictPolicy = conflictPolicy,
+    private val subtotals = mutableMapOf<String, SyncSubfolderResult>()
+    private var nextProgressAt = 0L
+    private var firstTransferEntry = true
+    private var state = FolderSyncProgress(location.id, conflictPolicy = conflictPolicy,
         selectedSubfolders = manualSubfolder?.let { subfolders.toSet() })
-        private set(value) {
+        set(value) {
+            val starting = firstTransferEntry && value.entryNumber > 0 && value.relativePath.isNotEmpty() &&
+                value.comparingFolders.isEmpty()
+            if (starting) firstTransferEntry = false
+            val immediate = starting || value.conflicts != field.conflicts || value.resolvedConflicts != field.resolvedConflicts ||
+                value.finishedSubfolders !== field.finishedSubfolders
             field = value
-            onProgress(value)
+            publishProgress(immediate)
         }
+    // 집계는 매번 반영하고 화면에 전달하거나 최종 결과를 저장할 때만 독립된 사본을 만든다.
+    val progress: FolderSyncProgress
+        get() = if (subtotals.isEmpty()) state else state.copy(subfolders = subtotals.toMap())
+
+    private fun publishProgress(immediate: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (!immediate && now < nextProgressAt) return
+        nextProgressAt = now + PROGRESS_INTERVAL_MS
+        onProgress(progress)
+    }
+
     var outcome = SyncOutcome.Success
         private set
     var changed = false
@@ -264,6 +287,9 @@ internal class FolderSyncRun(
     private val remotePrefix = "$SYNC_FILE_PREFIX${location.id}-"
     private val localPrefix = ".$remotePrefix"
     private var selectedChildren: Map<String, Set<String>>? = null
+    // 다음 부분 실행에서 해소된 실패와 충돌을 구분한다.
+    val failedPaths = mutableSetOf<String>()
+    val conflictPaths = mutableSetOf<String>()
     // 서버가 파일 ID를 알려 주면(Nextcloud·ownCloud) 새 파일을 올릴 때 체크섬을 함께 보낸다.
     @Volatile private var reportsFileIds = false
     private val newLocalFiles = mutableListOf<LocalOnly>()
@@ -271,7 +297,7 @@ internal class FolderSyncRun(
     private val goneLocally = mutableListOf<LocalGone>()
     private val goneRemotely = mutableListOf<RemoteGone>()
     // 키는 옮긴 뒤의 경로다. 원래 경로는 movedAway에 두어 삭제하거나 다시 받지 않게 한다.
-    private val serverMoves = mutableMapOf<String, ServerMove>()
+    private val uploadPlans = mutableMapOf<String, UploadPlan>()
     private val deviceMoves = mutableMapOf<String, RemoteGone>()
     private val movedAway = hashSetOf<String>()
     val remoteEdits = mutableListOf<RemoteFileChange>()
@@ -285,16 +311,25 @@ internal class FolderSyncRun(
     private var readers = 0
     private var readingSince = 0L
 
-    // 전체 합계와 함께 경로가 속한 연결된 하위 폴더의 집계도 갱신한다.
-    private fun tally(path: String, current: FolderSyncProgress = progress, change: SyncSubfolderResult.() -> SyncSubfolderResult) {
+    // 같은 폴더의 연속된 파일은 집계 대상 목록을 공유한다. 폴더 자체의 집계에는 자신도 포함한다.
+    private var lastDirectory = ""
+    private var owners = emptyList<String>()
+    private fun tally(path: String, current: FolderSyncProgress = state, directory: Boolean = false,
+        change: SyncSubfolderResult.() -> SyncSubfolderResult) {
         val total = SyncSubfolderResult(current.counts, current.conflicts, current.resolvedConflicts).change()
-        val owners = subfolders.filter(path::isWithinSubfolder)
-        progress = current.copy(
+        if (total.conflicts > current.conflicts) conflictPaths.add(path)
+        if (subfolders.isNotEmpty()) {
+            val length = if (directory) path.length else path.lastIndexOf('/').coerceAtLeast(0)
+            if (length != lastDirectory.length || !path.startsWith(lastDirectory)) {
+                lastDirectory = path.substring(0, length)
+                owners = subfolders.filter(lastDirectory::isWithinSubfolder)
+            }
+            for (owner in owners) subtotals[owner] = (subtotals[owner] ?: SyncSubfolderResult()).change()
+        }
+        state = current.copy(
             counts = total.counts,
             conflicts = total.conflicts,
             resolvedConflicts = total.resolvedConflicts,
-            subfolders = if (owners.isEmpty()) current.subfolders else
-                current.subfolders + owners.associateWith { (current.subfolders[it] ?: SyncSubfolderResult()).change() },
         )
     }
 
@@ -304,10 +339,11 @@ internal class FolderSyncRun(
         }
         selectedChildren = paths?.let(::childrenForChanges)
         selectedChildren?.let { selected ->
-            progress = progress.copy(selectedSubfolders = subfolders.filterTo(mutableSetOf()) { syncKey("$it/") in selected })
+            state = state.copy(selectedSubfolders = subfolders.filterTo(mutableSetOf()) { syncKey("$it/") in selected })
         }
         try {
             prepareTree(Directory("", location.localId, remotePath, 0))
+            publishProgress(immediate = true)
             applyComparedStamps()
             checkpointIfDue()
             planMoves()
@@ -323,7 +359,8 @@ internal class FolderSyncRun(
                 !it.hasHiddenFolderSegment() && !location.excludesSubfolder(it)
         }
         forgotten.forEach(files::remove)
-        progress = progress.copy(relativePath = "", entryNumber = 0, directoryEntries = 0)
+        state = state.copy(relativePath = "", entryNumber = 0, directoryEntries = 0)
+        publishProgress(immediate = true)
     }
 
     private suspend fun readFolderLists(
@@ -419,14 +456,14 @@ internal class FolderSyncRun(
     private suspend fun <T> markComparing(directory: Directory, countPeak: Boolean, block: suspend () -> T): T {
         val path = directory.relative.trimEnd('/')
         synchronized(this) {
-            val comparing = progress.comparingFolders + path
+            val comparing = state.comparingFolders + path
             if (countPeak) peakComparisons = maxOf(peakComparisons, comparing.size)
-            progress = progress.copy(comparingFolders = comparing)
+            state = state.copy(comparingFolders = comparing)
         }
         try {
             return block()
         } finally {
-            synchronized(this) { progress = progress.copy(comparingFolders = progress.comparingFolders - path) }
+            synchronized(this) { state = state.copy(comparingFolders = state.comparingFolders - path) }
         }
     }
 
@@ -503,8 +540,8 @@ internal class FolderSyncRun(
             synchronized(this) {
                 observed.addAll(stable)
                 updatedStamps.putAll(stamps)
-                val position = progress.copy(relativePath = folder, entryNumber = unchanged, directoryEntries = directoryEntries)
-                tally(folder, position) { plusUnchanged(stable.size) }
+                val position = state.copy(relativePath = folder, entryNumber = unchanged, directoryEntries = directoryEntries)
+                tally(folder, position, directory = true) { plusUnchanged(stable.size) }
             }
             stable.clear()
             stamps.clear()
@@ -551,9 +588,8 @@ internal class FolderSyncRun(
             val localStamp = existing?.syncStamp()
             val remoteStamp = entry.syncStamp()
             // 서버 체크섬이 기록한 해시와 같으면 ETag가 바뀌었어도 내용은 그대로다.
-            val sameByChecksum = previous != null && localStamp != null && previous.local.modified > 0 &&
-                previous.local == localStamp && entry.serverSha256 == previous.hash
-            if (previous?.matchesBoth(localStamp, remoteStamp) == true || sameByChecksum) {
+            val serverHash = if (previous == null) null else entry.serverSha256
+            if (previous?.matchesBoth(localStamp, remoteStamp, serverHash) == true) {
                 if (syncKey(path) in subfolderKeys) continue
                 if (previous.remote != remoteStamp) stamps[path] = remoteStamp
                 stable.add(path)
@@ -561,7 +597,7 @@ internal class FolderSyncRun(
                 remoteEntries.remove(key)
                 remaining.remove()
                 if (stable.size == 256) reportUnchanged()
-            } else if (previous.canQueueDownload(localStamp, remoteStamp)) {
+            } else if (previous.canQueueDownload(localStamp, remoteStamp, serverHash)) {
                 val job = PendingDownload(key, entry, existing, previous?.hash)
                 if (existing == null) {
                     newDownloads.add(job)
@@ -601,31 +637,42 @@ internal class FolderSyncRun(
     private suspend fun planMoves() {
         if (goneRemotely.isNotEmpty() && newRemoteFiles.isNotEmpty()) {
             val byFileId = goneRemotely.filter { it.record.remote?.fileId != null }.groupBy { it.record.remote?.fileId }
-            val byHash = goneRemotely.groupBy { it.record.hash }
-            val used = hashSetOf<String>()
+            val byHash = mutableMapOf<String, ArrayDeque<RemoteGone>>()
+            for (source in goneRemotely) {
+                byHash.getOrPut(source.record.hash) { ArrayDeque(1) }.addLast(source)
+            }
             for (target in newRemoteFiles) {
+                currentCoroutineContext().ensureActive()
                 val entry = target.entry
-                // 파일 ID가 같아도 옮기면서 내용이 바뀌었을 수 있어 크기와 수정 시각까지 확인한다.
+                // 이동 중 내용이 바뀌면 ID와 시각이 같아도 기존 복사본을 사용하지 않는다.
+                val hash = entry.serverSha256
                 val sameFile = entry.fileId?.let { id -> byFileId[id]?.singleOrNull() }?.takeIf { source ->
                     val saved = source.record.remote
                     saved != null && saved.size == entry.size && saved.modified > 0 && saved.modified == entry.modified &&
-                        !entry.modifiedTimeIsApproximate && source.path !in used
+                        !entry.modifiedTimeIsApproximate && source.path !in movedAway &&
+                        (hash == null || hash == source.record.hash)
                 }
-                val source = sameFile ?: entry.serverSha256?.let { hash ->
-                    byHash[hash]?.firstOrNull { it.path !in used && it.record.local.size == entry.size }
+                val source = sameFile ?: byHash[hash]?.let { candidates ->
+                    // ID로 먼저 짝지은 후보는 큐에서 한 번만 건너뛴다.
+                    while (candidates.isNotEmpty() && candidates.first().path in movedAway) candidates.removeFirst()
+                    if (candidates.firstOrNull()?.record?.local?.size == entry.size) candidates.removeFirst() else null
                 } ?: continue
-                used.add(source.path)
                 deviceMoves[target.path] = source
                 movedAway.add(source.path)
             }
         }
         if (goneLocally.isNotEmpty() && newLocalFiles.isNotEmpty()) {
-            val bySize = goneLocally.groupBy { it.record.local.size }
-            val used = hashSetOf<String>()
+            val remainingBySize = mutableMapOf<Long, Int>()
+            val byHash = mutableMapOf<String, ArrayDeque<LocalGone>>()
+            for (source in goneLocally) {
+                val size = source.record.local.size
+                remainingBySize[size] = (remainingBySize[size] ?: 0) + 1
+                byHash.getOrPut(source.record.hash) { ArrayDeque(1) }.addLast(source)
+            }
             for (target in newLocalFiles) {
                 currentCoroutineContext().ensureActive()
-                val candidates = bySize[target.document.size]?.filter { it.path !in used }
-                if (candidates.isNullOrEmpty()) continue
+                val size = target.document.size
+                val remaining = remainingBySize[size] ?: continue
                 // 크기가 같은 후보가 있을 때만 새 파일의 내용을 읽는다.
                 val hash = try {
                     local.fingerprint(target.document)
@@ -634,9 +681,13 @@ internal class FolderSyncRun(
                 } catch (_: SecurityException) {
                     continue
                 }
-                val source = candidates.firstOrNull { it.record.hash == hash } ?: continue
-                used.add(source.path)
-                serverMoves[target.path] = ServerMove(source, hash)
+                val matches = byHash[hash]
+                val source = if (matches != null && matches.first().record.local.size == size) matches.removeFirst() else null
+                // 이동할 원본이 없어도 업로드 전에 같은 파일을 다시 읽을 필요가 없다.
+                uploadPlans[target.path] = UploadPlan(hash, source)
+                if (source == null) continue
+                if (matches.isNullOrEmpty()) byHash.remove(hash)
+                if (remaining == 1) remainingBySize.remove(size) else remainingBySize[size] = remaining - 1
                 movedAway.add(source.path)
             }
         }
@@ -651,7 +702,7 @@ internal class FolderSyncRun(
                 val (localHash, localSha1) = if (serverSha1 == null) local.fingerprint(left) to null else local.fingerprintWithSha1(left)
                 // 서버가 저장한 체크섬이 있으면 내려받지 않고 비교한다. SHA-1은 같은지 확인하는 데만 쓴다.
                 // 다운로드에 쓰일 파일은 적용 단계에서 임시 파일로 받아 다시 읽는 일을 피한다.
-                val remoteHash = previous?.hashForRemote(right.syncStamp()) ?: serverSha256
+                val remoteHash = serverSha256 ?: previous?.hashForRemote(right.syncStamp())
                     ?: localHash.takeIf { localSha1 != null && localSha1 == serverSha1 }
                     ?: if (mayStageRemote(localHash, previous)) null else transport.digest(server, right.path).hex()
                 Result.success(ContentComparison(localHash, remoteHash))
@@ -705,7 +756,7 @@ internal class FolderSyncRun(
             plan.localParts.forEach { runCatching { local.delete(it.id) } }
             plan.remoteParts.forEach { runCatching { transport.deleteFile(server, it.path, it.etag) } }
         }
-        progress = progress.copy(relativePath = relative.trimEnd('/'), entryNumber = unchanged, directoryEntries = directoryEntries)
+        state = state.copy(relativePath = relative.trimEnd('/'), entryNumber = unchanged, directoryEntries = directoryEntries)
         if (downloads.isNotEmpty()) beginTransfer()
         var writableLocal = localDirectory
         var writableRemote = remoteDirectory
@@ -739,7 +790,7 @@ internal class FolderSyncRun(
             }
             // 충돌 복사본을 이번 실행에서 기록한 경우 이전 목록으로 다시 처리하지 않는다.
             if (path in preservedPaths) continue
-            progress = progress.copy(relativePath = path, entryNumber = entryNumber, directoryEntries = directoryEntries)
+            state = state.copy(relativePath = path, entryNumber = entryNumber, directoryEntries = directoryEntries)
             if (sameKey.any { it != name } || locals.size > 1 || remotes.size > 1 ||
                 remotes.any(RemoteEntry::unsupported) || !validSyncName(name)
             ) {
@@ -786,7 +837,7 @@ internal class FolderSyncRun(
         // 전송 없이 내용 비교로 확정한 기록도 폴더를 마칠 때마다 주기적으로 저장한다.
         checkpointIfDue()
         subfolders.firstOrNull { relative.trimEnd('/').equals(it, ignoreCase = true) }?.let { finished ->
-            progress = progress.copy(finishedSubfolders = progress.finishedSubfolders + finished)
+            state = state.copy(finishedSubfolders = state.finishedSubfolders + finished)
         }
     }
 
@@ -808,15 +859,15 @@ internal class FolderSyncRun(
         val pending = downloads.withIndex().iterator()
         val processed = mutableSetOf<String>()
         val missingTimes = mutableMapOf<String, Long>()
-        val state = Any()
+        val downloadLock = Any()
         coroutineScope {
             repeat(minOf(downloads.size, MAX_CONCURRENT_DOWNLOADS)) {
                 launch {
                     while (true) {
                         currentCoroutineContext().ensureActive()
-                        val next = synchronized(state) {
+                        val next = synchronized(downloadLock) {
                             if (!pending.hasNext()) null else pending.next().also { (index, download) ->
-                                progress = progress.copy(relativePath = relative + download.remote.name,
+                                state = state.copy(relativePath = relative + download.remote.name,
                                     entryNumber = alreadyChecked + index + 1, directoryEntries = directoryEntries)
                             }
                         } ?: break
@@ -824,7 +875,7 @@ internal class FolderSyncRun(
                         val path = relative + job.remote.name
                         try {
                             val file = receiveFile(parent, path, job)
-                            synchronized(state) {
+                            synchronized(downloadLock) {
                                 observed.add(path)
                                 processed.add(job.key)
                                 files[path] = file.record
@@ -833,12 +884,12 @@ internal class FolderSyncRun(
                                 checkpointIfDue()
                             }
                         } catch (error: IOException) {
-                            synchronized(state) {
+                            synchronized(downloadLock) {
                                 processed.add(job.key)
                                 recordFailure(path, error.syncOutcome())
                             }
                         } catch (_: SecurityException) {
-                            synchronized(state) {
+                            synchronized(downloadLock) {
                                 processed.add(job.key)
                                 recordFailure(path, SyncOutcome.Failed)
                             }
@@ -888,14 +939,18 @@ internal class FolderSyncRun(
     }
 
     private fun recordFailure(path: String, failure: SyncOutcome) {
-        outcome = maxOf(outcome, failure)
+        failedPaths.add(path)
+        if (failure > outcome) {
+            outcome = failure
+            publishProgress(immediate = true)
+        }
         observed.add(path)
         unscanned.add("$path/")
     }
 
     // 충돌한 항목과 그 아래 기록은 지우지 않도록 접두사만 남기고, 실행이 끝날 때 한 번에 확인한다.
     private fun conflict(relative: String, name: String) {
-        tally(relative + name) { plusConflict() }
+        tally(relative + name, directory = true) { plusConflict() }
         conflicted.add(syncKey(relative + name) + "/")
     }
 
@@ -936,21 +991,22 @@ internal class FolderSyncRun(
         // 서버에 없는 새 로컬 파일은 올리면서 한 번만 해시를 계산한다.
         if (previous == null && right == null && left != null) {
             beginTransfer()
-            val move = serverMoves.remove(path)
-            if (move != null && moveOnServer(path, name, left, move, ensureRemote)) return
-            upload(path, ensureRemote(), name, left, move?.hash, null, null)
+            val plan = uploadPlans.remove(path)
+            if (plan?.moveFrom != null && moveOnServer(path, name, left, plan.moveFrom, ensureRemote)) return
+            upload(path, ensureRemote(), name, left, plan?.hash, null, null)
             return
         }
         val localStamp = left?.syncStamp()
         val remoteStamp = right?.syncStamp()
         // 양쪽 목록 정보가 그대로면 원본을 열지 않는다. 덮어쓰기와 삭제는 아래에서 내용을 검증한다.
-        if (previous?.matchesBoth(localStamp, remoteStamp) == true) {
+        val serverHash = right?.serverSha256
+        if (previous?.matchesBoth(localStamp, remoteStamp, serverHash) == true) {
             if (previous.remote != remoteStamp) files[path] = previous.copy(remote = remoteStamp)
             tally(path) { plusUnchanged() }
             return
         }
         val localHash = compared?.localHash ?: left?.let { local.fingerprint(it) }
-        val knownRemoteHash = compared?.remoteHash ?: previous?.hashForRemote(remoteStamp) ?: right?.serverSha256
+        val knownRemoteHash = compared?.remoteHash ?: serverHash ?: previous?.hashForRemote(remoteStamp)
         val draft = if (knownRemoteHash == null && left != null && right != null && mayStageRemote(localHash, previous)) {
             beginTransfer()
             stageDownload(requireNotNull(localParent), right)
@@ -966,55 +1022,61 @@ internal class FolderSyncRun(
 
     // 서버에서 옮긴 파일을 기기에서도 옮긴다. 원래 파일이 그대로일 때만 옮기고, 실패하면 평소처럼 내려받는다.
     private suspend fun moveOnDevice(path: String, name: String, entry: RemoteEntry, move: RemoteGone, ensureLocal: () -> String): Boolean {
-        try {
+        val moved = try {
             val parent = ensureLocal()
-            if (local.document(move.document.id) == move.document) {
-                val moved = local.document(local.move(move.document, parent, name))
-                files.remove(move.path)
-                files[path] = SyncedFile(move.record.hash, moved.syncStamp(), entry.syncStamp())
-                observed.add(move.path)
-                countDownload(path)
-                checkpointIfDue()
-                return true
-            }
+            if (local.document(move.document.id) != move.document) null
+            else local.document(local.move(move.document, parent, name))
         } catch (error: CancellationException) {
             throw error
         } catch (_: IOException) {
+            null
         } catch (_: SecurityException) {
+            null
         }
-        // 아직 처리하지 않은 원래 위치는 평소대로 처리한다.
-        movedAway.remove(move.path)
+        if (moved == null) return moveFailed(move.path)
+        files.remove(move.path)
+        files[path] = SyncedFile(move.record.hash, moved.syncStamp(), entry.syncStamp())
+        observed.add(move.path)
+        countDownload(path)
+        checkpointIfDue()
+        return true
+    }
+
+    private fun moveFailed(source: String): Boolean {
+        movedAway.remove(source)
+        // 이미 건너뛴 원래 위치는 이번 실행에서 다시 순회하지 않는다. 기록을 남기고 미완료로 표시한다.
+        if (source in observed) recordFailure(source, SyncOutcome.Failed)
         return false
     }
 
     // 기기에서 옮긴 파일을 서버에서도 옮긴다. 서버 파일이 기록과 같을 때만 옮기고, 실패하면 평소처럼 올린다.
-    private suspend fun moveOnServer(path: String, name: String, file: LocalDocument, move: ServerMove,
+    private suspend fun moveOnServer(path: String, name: String, file: LocalDocument, source: LocalGone,
         ensureRemote: suspend () -> String): Boolean {
-        val source = move.source
-        try {
-            val parent = ensureRemote()
+        val parent: String
+        val moved = try {
+            parent = ensureRemote()
             // 강한 ETag가 있으면 그 사이 바뀐 서버 파일은 옮기지 않는다.
-            val moved = transport.moveEntry(server, source.remote, parent, name)
-            files.remove(source.path)
-            files[path] = SyncedFile(move.hash, file.syncStamp(), moved.syncStamp())
-            observed.add(source.path)
-            tally(path) { plusUploaded() }
-            changed = true
-            remoteChanged = true
-            if (selectedChildren != null) {
-                remoteEdits += RemoteFileChange(server.id, transport.parent(server, source.remote.path), source.remote.path, null)
-                remoteEdits += RemoteFileChange(server.id, parent, moved.path, moved)
-            }
-            onPublished(path, moved)
-            checkpointIfDue()
-            return true
+            transport.moveEntry(server, source.remote, parent, name)
         } catch (error: CancellationException) {
             throw error
         } catch (_: IOException) {
+            return moveFailed(source.path)
         } catch (_: SecurityException) {
+            return moveFailed(source.path)
         }
-        movedAway.remove(source.path)
-        return false
+        files.remove(source.path)
+        files[path] = SyncedFile(source.record.hash, file.syncStamp(), moved.syncStamp())
+        observed.add(source.path)
+        tally(path) { plusUploaded() }
+        changed = true
+        remoteChanged = true
+        if (selectedChildren != null) {
+            remoteEdits += RemoteFileChange(server.id, transport.parent(server, source.remote.path), source.remote.path, null)
+            remoteEdits += RemoteFileChange(server.id, parent, moved.path, moved)
+        }
+        onPublished(path, moved)
+        checkpointIfDue()
+        return true
     }
 
     private fun mayStageRemote(localHash: String?, previous: SyncedFile?): Boolean =
@@ -1105,13 +1167,15 @@ internal class FolderSyncRun(
             val limit = entry.size.takeIf { it > 0 } ?: Long.MAX_VALUE
             received = transport.download(server, entry.path, DigestOutputStream(output, digest), limit, allowEmpty = true, etag = entry.etag)
         }
-        // 응답 길이는 전송 중에 확인하므로 받은 크기만 목록의 크기와 비교한다.
-        if (entry.size > 0 && received != entry.size) {
+        // 전송 중 계산한 해시를 사용해 원본 교체 전에 서버 체크섬도 확인한다.
+        val hash = digest.digest().hex()
+        val expected = entry.serverSha256
+        if ((entry.size > 0 && received != entry.size) || (expected != null && hash != expected)) {
             runCatching { local.delete(draft.id) }
             throw IOException("서버 파일이 변경되었거나 전송이 중단되었습니다.")
         }
         val stamp = draft.stamp?.takeIf { it.size == received && it.modified > 0 } ?: SyncStamp(received, 0)
-        return StagedDownload(draft.id, parent, draftName, digest.digest().hex(), stamp)
+        return StagedDownload(draft.id, parent, draftName, hash, stamp)
     }
 
     private suspend fun installDownload(draft: StagedDownload, name: String, existing: LocalDocument?): String {
@@ -1365,8 +1429,8 @@ private fun RemoteEntry.syncStamp() = SyncStamp(size, modified, etag, fileId)
  * 없으면 크기·정확한 수정 시각·ETag가 모두 같을 때 그대로로 본다. 휴지통 이동처럼 되돌릴 수 있는 작업에만 쓴다.
  */
 private fun SyncedFile.remoteUnchanged(entry: RemoteEntry): Boolean {
-    if (hashForRemote(entry.syncStamp()) != null) return true
     entry.serverSha256?.let { return it == hash }
+    if (hashForRemote(entry.syncStamp()) != null) return true
     val saved = remote ?: return false
     return !entry.modifiedTimeIsApproximate && saved.size == entry.size && saved.modified > 0 &&
         saved.modified == entry.modified && saved.etag == entry.etag
